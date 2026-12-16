@@ -1,7 +1,7 @@
 // 刷题 · Service Worker
 // 策略：页面「网络优先（3 秒超时）→ 离线回退缓存」，保证更新能及时生效、断网也能打开。
 // 每次发布新版本时，把 CACHE 里的日期改掉即可（不改也能更新，因为页面走网络优先）。
-const CACHE = 'quiz-app-2026-12-15';
+const CACHE = 'quiz-app-2026-12-16';
 const NET_TIMEOUT = 3000;
 
 self.addEventListener('install', e => {

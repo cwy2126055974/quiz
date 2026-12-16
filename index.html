@@ -69,21 +69,24 @@ input,textarea{font:inherit;color:inherit}
 /* ---------- layout: wide ---------- */
 .shell{display:block}
 @media (min-width:900px){
-  .shell{display:grid;grid-template-columns:286px minmax(0,1fr);min-height:100vh}
-  .side{border-right:1px solid var(--line);padding:calc(env(safe-area-inset-top) + 20px) 16px 20px;
-    position:sticky;top:0;height:100vh;overflow:auto;display:flex;flex-direction:column;gap:12px}
-  .main{min-width:0;display:flex;flex-direction:column;height:100vh}
+  .shell{display:grid;grid-template-columns:286px minmax(0,1fr);min-height:100vh;min-height:var(--app-h,100dvh)}
+  .side{border-right:1px solid var(--line);padding:calc(env(safe-area-inset-top) + 20px) 16px calc(env(safe-area-inset-bottom) + 20px);
+    position:sticky;top:0;height:100vh;height:var(--app-h,100dvh);overflow:auto;display:flex;flex-direction:column;gap:12px;
+    overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+  .main{min-width:0;display:flex;flex-direction:column;height:100vh;height:var(--app-h,100dvh);overflow:hidden}
   .main .nav{padding-top:calc(env(safe-area-inset-top) + 14px)}
-  .main .scroll{overflow:auto;flex:1;padding-bottom:8px}
+  .main .scroll{overflow:auto;flex:1;padding-bottom:8px;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
   .main .wrap{max-width:660px}
   .only-narrow{display:none!important}
 }
 @media (max-width:899px){
   .side{display:none}
   .only-wide{display:none!important}
-  .main{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column}
+  .main{min-height:100vh;min-height:100dvh;min-height:var(--app-h,100dvh);display:flex;flex-direction:column}
   .main>.scroll{flex:1}
 }
+/* 宽屏答题/首页时锁住整页滚动，只让内部容器滚（防止 iOS 上整页被拖动、侧栏跟着走） */
+html.lock-scroll,body.lock-scroll{overflow:hidden;height:100%;height:var(--app-h,100dvh);overscroll-behavior:none}
 
 /* ---------- answer card ---------- */
 .achead{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
@@ -176,8 +179,8 @@ input,textarea{font:inherit;color:inherit}
 .booktools{position:fixed!important;left:0;right:0;bottom:0;max-width:none!important;width:100%!important;
   margin:0!important;border-radius:0!important;border-left:0;border-right:0;border-bottom:0}
 @media (min-width:900px){
-  .tools{position:static;margin:16px auto 18px;width:100%;max-width:660px;border:1px solid var(--line);
-    border-radius:14px;padding:8px 14px}
+  .tools{position:static;margin:16px auto 12px;width:100%;max-width:660px;border:1px solid var(--line);
+    border-radius:14px;padding:8px 14px calc(env(safe-area-inset-bottom) + 8px)}
 }
 .tool{flex:1;text-align:center;font-size:11.5px;color:var(--muted);line-height:1.3;padding:4px 0;border-radius:8px}
 .tool .i{display:block;font-size:18px;margin-bottom:1px;color:var(--ink)}
@@ -324,7 +327,7 @@ function queueOf(list,rec,mode,section,prevIds){
 /*PURE-END*/
 
 const LS='quizapp.v1';
-const APP_VERSION='2026-12-15';
+const APP_VERSION='2026-12-16';
 const $=(s,r=document)=>r.querySelector(s);
 const app=$('#app');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -368,6 +371,25 @@ function allQuestions(){ return S.banks.flatMap(b=>b.questions); }
 function bankQuestions(keys){ return S.banks.filter(b=>!keys||keys.has(b.key)).flatMap(b=>b.questions); }
 function findQ(id){ return IDX[id]; }
 function bankOf(id){ return (IDX[id]||{}).bank; }
+
+/* ---------- 视口高度与整页滚动锁（iPad Safari 地址栏/安全区） ---------- */
+function syncAppH(){
+  try{
+    const vv=window.visualViewport;
+    if(vv && vv.scale>1.01) return;          // 双指缩放时不改布局
+    const h=Math.round((vv&&vv.height)||window.innerHeight||0);
+    if(h>0) document.documentElement.style.setProperty('--app-h',h+'px');
+  }catch(e){}
+}
+function isWide(){ return window.matchMedia('(min-width:900px)').matches; }
+function setScrollLock(on){
+  on=!!on;
+  document.documentElement.classList.toggle('lock-scroll',on);
+  document.body.classList.toggle('lock-scroll',on);
+}
+function updateScrollLock(){
+  setScrollLock(isWide() && (A.view==='home'||A.view==='quiz'));
+}
 
 /* ---------- toast ---------- */
 let toastEl=null,toastTimer=null;
@@ -640,6 +662,7 @@ function renderHome(){
       main.addEventListener('animationend',()=>main.classList.remove(cls),{once:true});
     }
   }
+  updateScrollLock();
   animTo('home');
 }
 function bind(sel,fn){ const el=$(sel); if(el) el.onclick=fn; }
@@ -940,6 +963,7 @@ function renderQuiz(){
   bindNoteActions(q);
   bindOptActions(q);
   saveProg();
+  updateScrollLock();
   animTo('quiz');
 }
 
@@ -1521,6 +1545,7 @@ function renderBook(kind){
     A.mode=kind==='note'?'custom':kind; A.section=''; A.queue=ids; A.idx=0;
     A.revealed={}; A.picked={}; A.acFilter='all'; renderQuiz();
   });
+  updateScrollLock();
   animTo('book');
 }
 function itemHTML(q){
@@ -1568,6 +1593,7 @@ function openOne(id){
 
 /* ================= SETTINGS ================= */
 function renderSettings(){
+  A.view='settings';
   const qs=allQuestions();
   const days=S.lastBackup?Math.floor((Date.now()-S.lastBackup)/86400000):null;
   const cf=cloudCfg();
@@ -1630,6 +1656,7 @@ function renderSettings(){
     ensureGroups(); rebuild(); save(true);
     A.selBanks=false; A.bankSel.clear(); A.page=1; A.lastView='settings';
     renderHome(); toast('已全部删除'); },true));
+  updateScrollLock();
   animTo('settings');
 }
 
@@ -2165,9 +2192,21 @@ function cloudConfigSheet(){
 
 /* ================= boot ================= */
 load();
+syncAppH();
 window.addEventListener('hashchange',()=>{});
-window.addEventListener('resize',()=>{ if(A.view==='quiz'){ const w=window.matchMedia('(min-width:900px)').matches; if(w!==A._wide){ A._wide=w; renderQuiz(); } } });
-A._wide=window.matchMedia('(min-width:900px)').matches;
+window.addEventListener('resize',()=>{
+  syncAppH();
+  updateScrollLock();
+  if(A.view==='quiz'){
+    const w=isWide();
+    if(w!==A._wide){ A._wide=w; renderQuiz(); }
+  }
+});
+window.addEventListener('orientationchange',()=>{ setTimeout(()=>{ syncAppH(); updateScrollLock(); if(A.view==='quiz') renderQuiz(); }, 180); });
+if(window.visualViewport){
+  window.visualViewport.addEventListener('resize',()=>{ syncAppH(); });
+}
+A._wide=isWide();
 renderHome();
 if(location.protocol==='https:'&&'serviceWorker' in navigator){
   navigator.serviceWorker.register('sw.js').catch(()=>{});
