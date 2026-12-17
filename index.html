@@ -162,6 +162,11 @@ html.lock-scroll,body.lock-scroll{overflow:hidden;height:100%;height:var(--app-h
 .myans{margin-top:9px;font-size:13px;color:var(--muted)}
 .myans b{color:var(--ink)}
 .mynote{margin-top:9px;font-size:13.5px;background:var(--blueBg);border-radius:9px;padding:8px 11px;white-space:pre-wrap}
+.essaybox{margin-top:16px;background:var(--card);border-radius:13px;padding:12px 14px;box-shadow:var(--shadow)}
+.essaybox .eh{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.essaybox .eh b{font-size:11.5px;color:var(--muted);letter-spacing:.06em;font-weight:600}
+.essaybox .eh span{font-size:11.5px;color:var(--muted)}
+.essaybox textarea.ta{min-height:110px;margin:0;background:var(--bg)}
 
 /* ---------- toolbar ---------- */
 .tools{position:sticky;bottom:0;z-index:20;background:var(--card);border-top:1px solid var(--line);
@@ -327,14 +332,14 @@ function queueOf(list,rec,mode,section,prevIds){
 /*PURE-END*/
 
 const LS='quizapp.v1';
-const APP_VERSION='2026-12-16';
+const APP_VERSION='2026-12-17d';
 const $=(s,r=document)=>r.querySelector(s);
 const app=$('#app');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 let S={banks:[],rec:{},prog:{},lastBackup:0,backupAt:0,cloud:null};
 let A={view:'home',bankKey:null,mode:null,section:'',idx:0,queue:[],scope:'*',
-       revealed:{},picked:{},sel:new Set(),selMode:false,bankSel:new Set(),selBanks:false,redoOne:new Set(),revealFromHistory:true,lastView:null,bkMode:'wrong',fBanks:new Set(),fq:'',fSec:'',sort:'recent',onlyNote:false,sideScroll:0};
+       revealed:{},collapsed:{},picked:{},sel:new Set(),selMode:false,bankSel:new Set(),selBanks:false,redoOne:new Set(),revealFromHistory:true,lastView:null,bkMode:'wrong',fBanks:new Set(),fq:'',fSec:'',sort:'recent',onlyNote:false,sideScroll:0};
 let IDX={};
 
 function load(){
@@ -351,6 +356,8 @@ function load(){
   }catch(e){}
   ensureGroups();
   rebuild();
+  // 兼容旧数据：自定义答案 / 争议题切换后，按当前生效答案重算答题卡与错题本
+  if(resyncAnswerRecords()) save(true);
 }
 let saveTimer=null;
 function save(noCloud){
@@ -809,7 +816,7 @@ function clearBankSheet(b){
 function clearBank(b,kind){
   for(const q of b.questions){
     const r=S.rec[q.id]; if(!r) continue;
-    if(kind==='seen'||kind==='all'){ delete r.seen; delete r.last; delete r.ok; delete r.ts; delete r.selfEval; }
+    if(kind==='seen'||kind==='all'){ delete r.seen; delete r.last; delete r.ok; delete r.ts; delete r.selfEval; delete r.essayText; delete r.essayNoAuto; }
     if(kind==='wrong'||kind==='all'){ delete r.wrong; }
     if(kind==='fav'||kind==='all'){ delete r.fav; }
     if(kind==='note'||kind==='all'){ delete r.note; }
@@ -889,7 +896,7 @@ function modeSheet(key){
 /* ================= QUIZ ================= */
 function progKey(){ return A.scope+'|'+A.mode+'|'+(A.section||''); }
 function startQuiz(scope,mode,section){
-  A.scope=scope; A.mode=mode; A.section=section||''; A.revealed={}; A.picked={}; A.acFilter='all'; A.sideScroll=0;
+  A.scope=scope; A.mode=mode; A.section=section||''; A.revealed={}; A.collapsed={}; A.picked={}; A.acFilter='all'; A.sideScroll=0;
   const ob=S.banks.find(b=>b.key===scope); if(ob){ ob.openedAt=Date.now(); }
   A.redoOne=new Set();
   // 顺序/随机/按小节：做过的题直接显示答案与解析；错题/收藏/单题复习：重新作答
@@ -1035,19 +1042,25 @@ function bindConflict(q){
       const mode=el.dataset.cm;
       if(mode==='custom'){ answerEditSheet(q); return; }
       const rec=R(q.id);
-      if(rec.ovAns){
-        delete rec.ovAns;
-        toast('已丢弃自定义答案，改按'+(mode==='checked'?'核对答案':'卷面答案')+'判分');
-      }
-      rec.conflictMode=mode; save(); renderQuiz();
+      const hadOv=!!rec.ovAns;
+      if(rec.ovAns) delete rec.ovAns;
+      rec.conflictMode=mode;
+      const res=syncRecForAnswer(q);
+      save(); renderQuiz();
+      const base=hadOv?'已丢弃自定义答案，改按'+(mode==='checked'?'核对答案':'卷面答案')+'判分'
+        :'已改按'+(mode==='checked'?'核对答案':'卷面答案')+'判分';
+      toast(base+answerSyncNote(res));
     };
   });
 }
 
 function isRev(q){
+  if(A.collapsed&&A.collapsed[q.id]) return false;
   if(A.revealed[q.id]) return true;
   if(!A.revealFromHistory) return false;
   if(A.redoOne&&A.redoOne.has(q.id)) return false;
+  // 主观题：本次只点过「显示参考答案」而未自评（或手动收起、重做后未自评），重进时不自动展开
+  if(q.type==='essay'&&RQ(q.id).essayNoAuto) return false;
   return RQ(q.id).seen>0;
 }
 function questionHTML(q,b){
@@ -1081,8 +1094,13 @@ function questionHTML(q,b){
 
   let optsHTML='';
   if(q.type==='essay'){
-    optsHTML=`<div class="opts">
-      <button class="opt" id="refBtn"><div class="lt">✎</div><div class="tx">主观题：先在纸上作答，再核对参考答案
+    const myText=(r.essayText!=null)?r.essayText:'';
+    optsHTML=`<div class="essaybox">
+      <div class="eh"><b>我的作答</b><span id="essayHint">${myText.trim()?'已自动保存':'写完后点「显示参考答案」核对 · 自动保存'}</span></div>
+      <textarea class="ta" id="essayIn" placeholder="在这里写下你的答案要点（自动保存）">${esc(myText)}</textarea>
+    </div>
+    <div class="opts">
+      <button class="opt" id="refBtn"><div class="lt">✎</div><div class="tx">主观题：先写下你的作答，再核对参考答案
         <div class="ex" style="color:var(--blue)">${revealed?'收起参考答案':'显示参考答案 →'}</div></div></button>
     </div>`;
   }else{
@@ -1148,13 +1166,32 @@ function bindOptions(q){
   const r=RQ(q.id);
   if(q.type==='essay'){
     const rb=$('#refBtn');
-    if(rb) rb.onclick=()=>{ A.revealed[q.id]=true; A.picked[q.id]=''; renderQuiz(); };
-    if(isRev(q)&&r.selfEval==null){
+    if(rb) rb.onclick=()=>{
+      const rec=R(q.id);
+      // 手动展开/收起都记为「本次未自评」，退出题库再进来时收起；自评后清除该标记
+      if(isRev(q)){ A.collapsed[q.id]=true; delete A.revealed[q.id]; }
+      else { delete A.collapsed[q.id]; A.revealed[q.id]=true; }
+      rec.essayNoAuto=true;
+      A.picked[q.id]=''; save(); renderQuiz();
+    };
+    const ta=$('#essayIn');
+    if(ta){
+      const fit=()=>{ ta.style.height='auto'; ta.style.height=Math.max(110,Math.min(ta.scrollHeight+2,360))+'px'; };
+      fit();
+      ta.addEventListener('input',()=>{
+        const rec=R(q.id); rec.essayText=ta.value;
+        const hint=$('#essayHint');
+        if(hint) hint.textContent=ta.value.trim()?'已自动保存':'写完后点「显示参考答案」核对 · 自动保存';
+        fit();
+        save();
+      });
+    }
+    if(isRev(q)&&(r.selfEval==null||(A.redoOne&&A.redoOne.has(q.id)))){
       const wrap=document.createElement('div');
       wrap.innerHTML=`<div class="opts" style="margin-top:9px">
         <button class="opt" data-self="1"><div class="lt" style="border-color:var(--green);color:var(--green)">✓</div><div class="tx">自评：答对了</div></button>
         <button class="opt" data-self="0"><div class="lt" style="border-color:var(--red);color:var(--red)">✕</div><div class="tx">自评：答错了</div></button></div>`;
-      const host=$('.qhead').parentNode.querySelector('.opts');
+      const host=app.querySelector('.note')||app.querySelector('.opts');
       if(host) host.after(wrap);
       wrap.querySelectorAll('[data-self]').forEach(b=>b.onclick=()=>selfEval(q,b.dataset.self==='1'));
     }
@@ -1179,9 +1216,38 @@ function bindOptions(q){
 
 function selfEval(q,ok){
   const r=R(q.id);
+  delete A.collapsed[q.id];
+  if(q.type==='essay') delete r.essayNoAuto;
   recordAnswer(q,ok?'✓':'✕',ok);
   A.revealed[q.id]=true;
   renderQuiz();
+}
+
+/* 在 ⋯ 菜单里直接更改主观题的对错：首次标记按自评一次记录；已有自评只改判定，不重复计作答次数 */
+function setEssayEval(q,ok){
+  const r=R(q.id);
+  const redo=!!(A.redoOne&&A.redoOne.has(q.id));
+  const had=!redo&&(r.selfEval===true||r.selfEval===false);
+  if(had&&r.selfEval===ok){ closeSheet(); return; }
+  closeSheet();
+  delete A.collapsed[q.id];
+  if(!had){
+    const hadWrong=!!r.wrong;
+    selfEval(q,ok);
+    if(ok&&!hadWrong) toast('本题已记为答对');
+    else if(!ok&&hadWrong) toast('本题已记为答错');
+    return;
+  }
+  if(A.redoOne) A.redoOne.delete(q.id);
+  delete r.essayNoAuto;
+  r.seen=r.seen||1;
+  r.selfEval=ok; r.last=ok?1:0; r.ts=Date.now();
+  let moved='';
+  if(ok){ if(r.wrong){ r.wrong=null; moved='out'; } }
+  else if(!r.wrong){ r.wrong='w'; moved='in'; }
+  A.revealed[q.id]=true;
+  save(); renderQuiz();
+  toast('本题已改为'+(ok?'答对':'答错')+(moved==='out'?'，已移出错题本':moved==='in'?'，已加入错题本':''));
 }
 
 function answer(q,picked){
@@ -1211,6 +1277,64 @@ function recordAnswer(q,picked,ok){
   }
   r.selfEval=(q.type==='essay')?ok:r.selfEval;
   save();
+}
+
+/* 答案改动（自定义 / 争议题切换 / 还原）后，按当前生效答案重算已作答记录、答题卡与错题本 */
+function syncRecForAnswer(q){
+  if(q.type==='essay') return null;
+  const r=S.rec[q.id];
+  if(!r||!r.seen||r.pick===undefined) return null;
+  const ok=isCorrectOf(q,r,r.pick);
+  if(ok===null) return null;
+  const want=ok?1:0;
+  const changed=r.last!==want;
+  r.last=want;
+  let moved='';
+  // 只在「判定翻转」时同步错题本，避免把手动加入/移出的错题本状态冲掉
+  if(changed){
+    if(ok){ if(r.wrong){ r.wrong=null; moved='out'; } }
+    else if(!r.wrong){ r.wrong='w'; moved='in'; }
+  }
+  return {ok, moved, changed};
+}
+function answerSyncNote(res){
+  if(!res) return '';
+  if(res.moved==='out') return '，已判对并移出错题本';
+  if(res.moved==='in') return '，已判错并加入错题本';
+  if(res.changed) return res.ok?'，已判对':'，已判错';
+  return '';
+}
+function resyncAnswerRecords(ids){
+  const set=ids?new Set(ids):null;
+  let n=0;
+  for(const b of S.banks){
+    for(const q of b.questions){
+      if(q.type==='essay') continue;
+      if(set&&!set.has(q.id)) continue;
+      const r=S.rec[q.id]; if(!r||!r.seen||r.pick===undefined) continue;
+      if(!set){
+        const hasOv=(r.ovAns!==undefined&&r.ovAns!==null)||(q.conflict&&r.conflictMode);
+        if(!hasOv) continue;
+        // 启动迁移只修正「判定与记录矛盾」的旧数据；手动加入错题本（last=1 且 wrong='m'）保持不动
+        const ok=isCorrectOf(q,r,r.pick);
+        if(ok===null) continue;
+        if((ok&&r.last===1)||(!ok&&r.last===0)) continue;
+      }
+      const res=syncRecForAnswer(q);
+      if(res&&(res.changed||res.moved)) n++;
+    }
+  }
+  return n;
+}
+
+/* 重做本题：清空这道题的作答历史（对错、作答次数、错题标记与次数、主观题作答/自评）；
+   收藏、笔记、改过的答案与解析保留；题目恢复为「未做」 */
+function clearQuestionHistory(q){
+  const r=S.rec[q.id]; if(!r) return;
+  delete r.seen; delete r.last; delete r.ok; delete r.ts; delete r.pick; delete r.selfEval;
+  delete r.wrong; delete r.wcount;
+  delete r.essayText; delete r.essayNoAuto;
+  if(!Object.keys(r).length) delete S.rec[q.id];
 }
 
 function go(d){
@@ -1247,27 +1371,39 @@ function noteSheet(q){
 /* ---------- edit answer / note ---------- */
 function quizMenu(q){
   const r=R(q.id);
+  const seCur=r.selfEval===true?'答对':(r.selfEval===false?'答错':'未自评');
+  const seOkSub=r.selfEval===true?'当前结果':((r.selfEval===false?'改为答对':'标记为答对')+(r.wrong?'（移出错题本）':''));
+  const seNoSub=r.selfEval===false?'当前结果':((r.selfEval===true?'改为答错':'标记为答错')+(r.wrong?'':'（加入错题本）'));
   openSheet({title:'第 '+q.no+' 题',body:`
-    ${isRev(q)?`<button class="rowbtn" id="redo"><div class="g"><b>重做本题</b><small>隐藏答案与解析，重新作答一次（历史记录保留）</small></div>›</button>`:''}
+    ${q.type==='essay'?`<div class="lbl" style="margin:4px 4px 6px">本题对错（自评） · 当前：${seCur}</div>
+      <button class="rowbtn" id="seOk"><div class="g"><b>答对</b><small>${seOkSub}</small></div>${r.selfEval===true?'✓':'›'}</button>
+      <button class="rowbtn" id="seNo"><div class="g"><b>答错</b><small>${seNoSub}</small></div>${r.selfEval===false?'✓':'›'}</button>`:''}
+    ${isRev(q)?`<button class="rowbtn" id="redo"><div class="g"><b>重做本题</b><small>${q.type==='essay'?'收起参考答案、清空所写作答与历史记录（含错题标记），重新作答一次':'清空本题作答与历史记录（含错题标记），重新作答一次'}</small></div>›</button>`:''}
     <button class="rowbtn" id="ja"><div class="g"><b>跳到指定题号</b><small>输入题号直达</small></div>›</button>
-    <button class="rowbtn" id="ea"><div class="g"><b>修改本题答案</b><small>当前：${esc(effAnswerOf(q,r)||'未设置')}</small></div>›</button>
-    <button class="rowbtn" id="en"><div class="g"><b>修改本题解析</b><small>${r.noteDel?'当前已删除':'共 '+(q.note?1:0)+' 段总解析'}</small></div>›</button>
-    <button class="rowbtn" id="eop"><div class="g"><b>修改逐项解析</b><small>按选项逐个改</small></div>›</button>
+    ${q.type==='essay'
+      ?`<button class="rowbtn" id="en"><div class="g"><b>修改参考答案</b><small>${r.noteDel?'当前已删除':'共 '+(q.note?1:0)+' 段参考答案'}</small></div>›</button>`
+      :`<button class="rowbtn" id="ea"><div class="g"><b>修改本题答案</b><small>当前：${esc(effAnswerOf(q,r)||'未设置')}</small></div>›</button>
+        <button class="rowbtn" id="en"><div class="g"><b>修改本题解析</b><small>${r.noteDel?'当前已删除':'共 '+(q.note?1:0)+' 段总解析'}</small></div>›</button>
+        <button class="rowbtn" id="eop"><div class="g"><b>修改逐项解析</b><small>按选项逐个改</small></div>›</button>`}
     <button class="rowbtn" id="rst"><div class="g"><b>还原本题所有修改</b><small>答案、解析恢复原文</small></div>›</button>`,
     onMount:m=>{
       const rd=m.querySelector('#redo');
       if(rd) rd.onclick=()=>{
         A.redoOne=A.redoOne||new Set(); A.redoOne.add(q.id);
-        delete A.revealed[q.id]; delete A.picked[q.id];
-        closeSheet(); renderQuiz();
+        delete A.revealed[q.id]; delete A.picked[q.id]; delete A.collapsed[q.id]; delete A.sel[q.id];
+        clearQuestionHistory(q);
+        save(); closeSheet(); renderQuiz(); toast('已重做，本题历史记录已清空');
       };
+      const seOk=m.querySelector('#seOk'); if(seOk) seOk.onclick=()=>setEssayEval(q,true);
+      const seNo=m.querySelector('#seNo'); if(seNo) seNo.onclick=()=>setEssayEval(q,false);
       m.querySelector('#ja').onclick=()=>jumpSheet();
-      m.querySelector('#ea').onclick=()=>answerEditSheet(q);
+      const ea=m.querySelector('#ea'); if(ea) ea.onclick=()=>answerEditSheet(q);
       m.querySelector('#en').onclick=()=>noteEditSheet(q);
-      m.querySelector('#eop').onclick=()=>optEditSheet(q);
+      const eop=m.querySelector('#eop'); if(eop) eop.onclick=()=>optEditSheet(q);
       m.querySelector('#rst').onclick=()=>{
-        const r2=R(q.id); delete r2.ovAns; delete r2.noteOv; r2.noteDel=false; delete r2.optOv; delete r2.optDel;
-        closeSheet(); save(); renderQuiz(); toast('已还原');
+        const r2=R(q.id); delete r2.ovAns; delete r2.noteOv; r2.noteDel=false; delete r2.optOv; delete r2.optDel; delete r2.conflictMode;
+        const res=syncRecForAnswer(q);
+        closeSheet(); save(); renderQuiz(); toast('已还原'+answerSyncNote(res));
       };
     }});
 }
@@ -1303,7 +1439,8 @@ function answerEditSheet(q){
       m.querySelector('#ok').onclick=()=>{
         const v=inp.value.trim().toUpperCase();
         if(!v){ delete r.ovAns; } else { r.ovAns=v; }
-        closeSheet(); save(); renderQuiz(); toast(v?'答案已修改为 '+v:'已清除自定义答案');
+        const res=syncRecForAnswer(q);
+        closeSheet(); save(); renderQuiz(); toast((v?'答案已修改为 '+v:'已清除自定义答案')+answerSyncNote(res));
       };
     }});
 }
@@ -1460,7 +1597,7 @@ function renderBook(kind){
   const actWord=kind==='note'?'删除笔记':(kind==='wrong'?'移出错题本':'取消收藏');
   const secs=[...new Set(
     (A.fBanks.size? all.filter(q=>A.fBanks.has(bankOf(q.id).key)) : all)
-      .map(q=>q.section||''))].sort(secRank);
+      .map(q=>q.section||''))].sort((a,b)=>secRank(a)-secRank(b));
   const showSecs=secs.length>1;
 
   const body=groups.map(g=>{
@@ -1543,7 +1680,7 @@ function renderBook(kind){
     if(!ids.length){ toast('没有题'); return; }
     A.scope=A.fBanks.size===1?[...A.fBanks][0]:'*';
     A.mode=kind==='note'?'custom':kind; A.section=''; A.queue=ids; A.idx=0;
-    A.revealed={}; A.picked={}; A.acFilter='all'; renderQuiz();
+    A.revealed={}; A.collapsed={}; A.picked={}; A.redoOne=new Set(); A.revealFromHistory=false; A.acFilter='all'; renderQuiz();
   });
   updateScrollLock();
   animTo('book');
@@ -1580,7 +1717,7 @@ function groupedBook(){
   for(const b of S.banks){
     const items=list.filter(q=>{ const h=bankOf(q.id); return h && h.key===b.key; });
     if(!items.length) continue;
-    const secs=[...new Set(items.map(q=>q.section||''))].sort(secRank);
+    const secs=[...new Set(items.map(q=>q.section||''))].sort((a,b)=>secRank(a)-secRank(b));
     out.push({bank:b, sections:secs.map(s=>({sec:s, items:items.filter(q=>(q.section||'')===s)}))});
   }
   return out;
@@ -1588,7 +1725,7 @@ function groupedBook(){
 function openOne(id){
   const hit=findQ(id); if(!hit) return;
   A.scope=hit.bank.key; A.mode='one'; A.section=''; A.queue=[id]; A.idx=0;
-  A.revealed[id]=true; A.picked[id]=''; renderQuiz();
+  A.revealed[id]=true; delete A.collapsed[id]; A.picked[id]=''; renderQuiz();
 }
 
 /* ================= SETTINGS ================= */
@@ -1639,7 +1776,7 @@ function renderSettings(){
   bind('#cloudUp',()=>{ pushCloud(true); });
   bind('#cloudDown',()=>{ pullCloud(); });
   bind('#clrProg',()=>confirmText('清空答题记录','所有题的作答历史、正确率、答题卡状态将被清空；题库、错题、收藏、笔记保留。','清空',()=>{
-    for(const id of Object.keys(S.rec)){ const r=S.rec[id]; delete r.seen; delete r.last; delete r.ok; delete r.ts; delete r.selfEval; }
+    for(const id of Object.keys(S.rec)){ const r=S.rec[id]; delete r.seen; delete r.last; delete r.ok; delete r.ts; delete r.selfEval; delete r.essayText; delete r.essayNoAuto; }
     S.prog={}; save(); renderSettings(); toast('已清空答题记录'); }));
   bind('#clrWrong',()=>confirmText('清空错题本','所有错题标记将被移除（含手动加入的）。','清空',()=>{
     for(const id of Object.keys(S.rec)){ delete S.rec[id].wrong; } save(); renderSettings(); toast('错题本已清空'); }));
@@ -1648,8 +1785,13 @@ function renderSettings(){
   bind('#clrNote',()=>confirmText('清空笔记','所有手写笔记将被删除，不可恢复。','清空',()=>{
     for(const id of Object.keys(S.rec)){ delete S.rec[id].note; } save(); renderSettings(); toast('笔记已清空'); }));
   bind('#clrEdit',()=>confirmText('还原所有修改','你改过的答案、解析将全部恢复为导入时的原文。','还原',()=>{
-    for(const id of Object.keys(S.rec)){ const r=S.rec[id]; delete r.ovAns; delete r.noteOv; delete r.optOv; r.noteDel=false; delete r.optDel; delete r.conflictMode; }
-    save(); renderSettings(); toast('已还原'); }));
+    const affected=[];
+    for(const id of Object.keys(S.rec)){ const r=S.rec[id];
+      if(r.ovAns!==undefined||r.conflictMode) affected.push(id);
+      delete r.ovAns; delete r.noteOv; delete r.optOv; r.noteDel=false; delete r.optDel; delete r.conflictMode; }
+    const n=resyncAnswerRecords(affected);
+    save(); renderSettings(); toast('已还原'+(n?'，并重算 '+n+' 题的判定':''));
+  }));
   bind('#clrAll',()=>confirmText('删除全部数据','这会删除所有题库，以及全部进度、错题、收藏、笔记。不可撤销。建议先备份。','删除',()=>{
     const keepCloud=S.cloud;
     S={banks:[],groups:[],activeGroup:null,rec:{},prog:{},lastBackup:0,backupAt:0,cloud:keepCloud};
@@ -1996,6 +2138,7 @@ function applyBackup(o){
     cloud:keepCloud
   };
   ensureGroups(); rebuild();
+  if(resyncAnswerRecords()) save(true);
   A.page=1; A.selBanks=false; A.bankSel.clear(); A.fq=''; A.fSec=''; A.lastView=null;
   save(true);
 }
